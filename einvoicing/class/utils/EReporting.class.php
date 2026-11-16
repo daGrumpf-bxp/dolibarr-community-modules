@@ -25,7 +25,6 @@
  */
 
 dol_include_once('einvoicing/class/einvoicing.class.php');
-dol_include_once('einvoicing/class/utils/CdarHandler.class.php');
 dol_include_once('einvoicing/lib/einvoicing.lib.php');
 require_once DOL_DOCUMENT_ROOT . '/compta/facture/class/facture.class.php';
 
@@ -220,9 +219,30 @@ class EInvoicingEReporting
 	}
 
 	/**
-	 * Build the B2C payment of a Dolibarr payment, over the B2C invoices it settles whose VAT is due on collection.
+	 * Tell whether the VAT of an invoice line falls due on collection, i.e. whether its cash-ins are reported.
 	 *
-	 * Each settled amount is split by VAT rate the way the status 212 does (CdarHandler), then summed per rate.
+	 * @param Facture		$invoice	Invoice of the line
+	 * @param FactureLigne	$line		Invoice line
+	 * @return bool
+	 */
+	public static function isLineTaxedOnCollection($invoice, $line)
+	{
+		// A down payment is taxed on collection whatever the scheme (CGI art. 269-2), see isCashInReportDue()
+		if ($invoice->type == Facture::TYPE_DEPOSIT) {
+			return in_array((int) $line->product_type, array(0, 1), true);
+		}
+		if ((int) $line->product_type === 1) {
+			return getDolGlobalString('TAX_MODE_SELL_SERVICE') == 'payment';
+		}
+
+		return ((int) $line->product_type === 0) && getDolGlobalString('TAX_MODE_SELL_PRODUCT') == 'payment';
+	}
+
+	/**
+	 * Build the B2C payment of a Dolibarr payment, over the B2C invoices it settles.
+	 *
+	 * A settled amount is spread over the lines in proportion to their TTC; only the share of the lines
+	 * whose VAT is due on collection is reported, summed per VAT rate.
 	 *
 	 * @param int								$date			Date of the payment (timestamp)
 	 * @param array<int,array{invoice:Facture,amount:float}>	$allocations	Invoices settled and the TTC amount settled on each
@@ -232,21 +252,33 @@ class EInvoicingEReporting
 	{
 		global $conf;
 
-		$cdarHandler = new CdarHandler($this->db);
 		$perRate = array();
 		foreach ($allocations as $allocation) {
-			foreach ($cdarHandler->getCashedAmountCharacteristics($allocation['invoice'], array('amount' => $allocation['amount'])) as $block) {
-				$rate = $block['ValuePercent'];
-				$perRate[$rate] = ($perRate[$rate] ?? 0.0) + (float) $block['ValueAmount'];
+			$invoice = $allocation['invoice'];
+			$totalTtc = 0.0;
+			foreach ($invoice->lines as $line) {
+				$totalTtc += (float) $line->total_ttc;
 			}
-		}
-		if (empty($perRate)) {
-			return null;
+			if (empty($totalTtc)) {
+				continue;
+			}
+			foreach ($invoice->lines as $line) {
+				if (!self::isLineTaxedOnCollection($invoice, $line)) {
+					continue;
+				}
+				$rate = (string) price2num($line->tva_tx, 'MU');
+				$perRate[$rate] = ($perRate[$rate] ?? 0.0) + (float) $allocation['amount'] * (float) $line->total_ttc / $totalTtc;
+			}
 		}
 
 		$subtotals = array();
 		foreach ($perRate as $rate => $amount) {
-			$subtotals[] = array('tax_percent' => self::decimal((float) $rate, 'MU'), 'amount' => self::decimal($amount), 'currency_code' => $conf->currency);
+			if ((float) price2num($amount, 'MT') != 0) {
+				$subtotals[] = array('tax_percent' => self::decimal((float) $rate, 'MU'), 'amount' => self::decimal($amount), 'currency_code' => $conf->currency);
+			}
+		}
+		if (empty($subtotals)) {
+			return null;
 		}
 
 		return array('date' => dol_print_date($date, '%Y-%m-%d', 'tzserver'), 'subtotals' => $subtotals);

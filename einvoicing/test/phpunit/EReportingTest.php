@@ -253,7 +253,12 @@ class EReportingTest extends CommonClassTest
 	 */
 	public function testBuildPaymentSumsRatesOverInvoices()
 	{
-		global $db;
+		global $conf, $db;
+
+		$savedSellService = getDolGlobalString('TAX_MODE_SELL_SERVICE');
+		$savedSellProduct = getDolGlobalString('TAX_MODE_SELL_PRODUCT');
+		$conf->global->TAX_MODE_SELL_PRODUCT = 'invoice';
+		$conf->global->TAX_MODE_SELL_SERVICE = 'payment';
 
 		$first = $this->invoice(array($this->line(1, 20, 100)));
 		$second = $this->invoice(array($this->line(1, 20, 50), $this->line(1, 10, 100)));
@@ -271,6 +276,17 @@ class EReportingTest extends CommonClassTest
 		}
 		$this->assertSame(array('20.00' => '180.00', '10.00' => '110.00'), $amounts);
 		$this->assertNull($ereporting->buildB2CPayment(dol_now(), array()), 'Nothing settled, nothing to report');
+
+		// Goods taxed on the invoice: only the share of the services is reported (half paid, half of 110)
+		$mixed = $this->invoice(array($this->line(0, 20, 60), $this->line(0, 5.5, 20), $this->line(1, 10, 100)));
+		$payment = $ereporting->buildB2CPayment(dol_now(), array(3 => array('invoice' => $mixed, 'amount' => 101.55)));
+		$this->assertSame(array(array('tax_percent' => '10.00', 'amount' => '55.00', 'currency_code' => $conf->currency)), $payment['subtotals']);
+
+		$goods = $this->invoice(array($this->line(0, 20, 100)));
+		$this->assertNull($ereporting->buildB2CPayment(dol_now(), array(4 => array('invoice' => $goods, 'amount' => 120.0))), 'Goods taxed on the invoice: no payment data');
+
+		$conf->global->TAX_MODE_SELL_SERVICE = $savedSellService;
+		$conf->global->TAX_MODE_SELL_PRODUCT = $savedSellProduct;
 	}
 
 	/**
