@@ -209,6 +209,82 @@ abstract class AbstractPDPProvider
 	}
 
 	/**
+	 * Tell whether the platform takes the e-reporting data (B2C sales and their cash-ins) through its API.
+	 *
+	 * @return bool
+	 */
+	public function supportsEReporting(): bool
+	{
+		return false;
+	}
+
+	/**
+	 * Read the company the platform reports for, with the VAT regime it holds for it.
+	 *
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingGetCompany()
+	{
+		return array('status_code' => 0, 'response' => 'EReportingNotSupportedByAP');
+	}
+
+	/**
+	 * Set the VAT regime the platform schedules the e-reporting by.
+	 *
+	 * @param string	$vatRegime		One of 'monthly', 'quarterly', 'simplified', 'vat_exemption'
+	 * @param bool		$vatOnDebits	True if the company opted for the VAT on debits
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingSetVatRegime($vatRegime, $vatOnDebits)
+	{
+		return array('status_code' => 0, 'response' => 'EReportingNotSupportedByAP');
+	}
+
+	/**
+	 * Send B2C transactions (sales to private individuals) to the platform, which aggregates and reports them.
+	 *
+	 * @param array<int,array<string,mixed>>	$transactions	Transactions, as built by EInvoicingEReporting
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingSendB2CTransactions($transactions)
+	{
+		return array('status_code' => 0, 'response' => 'EReportingNotSupportedByAP');
+	}
+
+	/**
+	 * Send B2C payments (cash-ins of operations whose VAT is due on collection) to the platform.
+	 *
+	 * @param array<int,array<string,mixed>>	$payments		Payments, as built by EInvoicingEReporting
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingSendB2CPayments($payments)
+	{
+		return array('status_code' => 0, 'response' => 'EReportingNotSupportedByAP');
+	}
+
+	/**
+	 * Get the e-reporting file (flux 10) the platform will send to the tax administration for a date.
+	 *
+	 * @param string	$date		Day of the period, 'YYYY-MM-DD'
+	 * @param string	$kind		'transaction' or 'payment'
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingPreview($date, $kind)
+	{
+		return array('status_code' => 0, 'response' => 'EReportingNotSupportedByAP');
+	}
+
+	/**
+	 * List the e-reportings the platform has already sent to the tax administration.
+	 *
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingList()
+	{
+		return array('status_code' => 0, 'response' => 'EReportingNotSupportedByAP');
+	}
+
+	/**
 	 * Check whether a recipient has an active reception address in the Approved Platforms
 	 * directory before attempting to send an e-invoice.
 	 *

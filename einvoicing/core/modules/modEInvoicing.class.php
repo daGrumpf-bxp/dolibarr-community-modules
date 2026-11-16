@@ -457,6 +457,23 @@ class modEInvoicing extends DolibarrModules
 			'object' => '',
 		);
 		/* END MODULEBUILDER LEFTMENU PDPSYNCPENDING */
+		/* BEGIN MODULEBUILDER LEFTMENU PDPEREPORTING */
+		$this->menu[$r++] = array(
+			'fk_menu' => 'fk_mainmenu=billing,fk_leftmenu=einvoicing_billing',
+			'type' => 'left',
+			'titre' => 'EReporting',
+			'mainmenu' => 'billing',
+			'leftmenu' => 'einvoicing_ereporting',
+			'url' => '/einvoicing/ereporting.php',
+			'langs' => 'einvoicing@einvoicing',
+			'position' => 1005,
+			'enabled' => 'isModEnabled("einvoicing") && !getDolGlobalString("EINVOICING_ONLY_GENERATE")',
+			'perms' => '$user->hasRight("einvoicing", "read")',
+			'target' => '',
+			'user' => 2,
+			'object' => '',
+		);
+		/* END MODULEBUILDER LEFTMENU PDPEREPORTING */
 		/* BEGIN MODULEBUILDER LEFTMENU PDPSOCIETIES */
 		// $this->menu[$r++] = array(
 		// 	'fk_menu' => 'fk_mainmenu=billing,fk_leftmenu=einvoicing_billing',

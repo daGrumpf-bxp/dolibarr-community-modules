@@ -63,6 +63,13 @@ class SuperPDPProvider extends AbstractPDPProvider
 	const MAX_SYNC_BATCHES = 50;
 
 	/**
+	 * First path segment of the e-reporting routes, which live on the AP API base (v1.beta).
+	 *
+	 * @const string[]
+	 */
+	const EREPORTING_RESOURCES = array('companies', 'b2c_transactions', 'b2c_payments', 'ereportings');
+
+	/**
 	 * Constructor
 	 *
 	 * Load setup properties and last token.
@@ -1445,9 +1452,10 @@ class SuperPDPProvider extends AbstractPDPProvider
 		// The OAuth token endpoint lives on the auth base (/oauth2/), not the Flow API base. This applies to
 		// every token grant: client_credentials, authorization_code and refresh_token.
 		$url = $this->getApiUrl(($resource == 'token' || $callType == 'get_access_token') ? 'auth' : 'api') . $resource;
-		if ($resource == 'validation_reports' || strpos($resource, 'french_directory') === 0 || strpos($resource, 'oauth2_sessions') === 0 || strpos($resource, 'directory_entries') === 0) {
-			// validation_reports, the French directory lookup, the oauth2 session info and the directory
-			// entries listing all live on the AP API base (v1.beta).
+		if ($resource == 'validation_reports' || strpos($resource, 'french_directory') === 0 || strpos($resource, 'oauth2_sessions') === 0 || strpos($resource, 'directory_entries') === 0
+			|| in_array(strtok($resource, '/?'), self::EREPORTING_RESOURCES, true)) {
+			// validation_reports, the French directory lookup, the oauth2 session info, the directory
+			// entries listing and the e-reporting routes all live on the AP API base (v1.beta).
 			$url = $this->getApiUrl('ap_api') . $resource;
 		}
 		if (strpos($resource, 'afnor-directory/') === 0) {
@@ -3194,5 +3202,89 @@ class SuperPDPProvider extends AbstractPDPProvider
 		}
 
 		return ['res' => $res, 'message' => $message];
+	}
+
+	/**
+	 * Tell whether the platform takes the e-reporting data through its API: SuperPDP does, on v1.beta.
+	 *
+	 * @return bool
+	 */
+	public function supportsEReporting(): bool
+	{
+		return true;
+	}
+
+	/**
+	 * Read the company the platform reports for (GET companies/me), with its VAT regime.
+	 *
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingGetCompany()
+	{
+		return $this->callApi('companies/me', 'GET', false, array(), 'ereporting_company');
+	}
+
+	/**
+	 * Set the VAT regime the platform schedules the e-reporting by (PATCH companies).
+	 *
+	 * @param string	$vatRegime		One of 'monthly', 'quarterly', 'simplified', 'vat_exemption'
+	 * @param bool		$vatOnDebits	True if the company opted for the VAT on debits
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingSetVatRegime($vatRegime, $vatOnDebits)
+	{
+		// getURLContent() learnt PATCH in Dolibarr 22: an older core would send a GET instead.
+		if ((float) DOL_VERSION < 22) {
+			return array('status_code' => 0, 'response' => 'EReportingVatRegimeSetOnAP');
+		}
+		$body = json_encode(array('vat_regime' => (string) $vatRegime, 'has_vat_on_debits' => (bool) $vatOnDebits));
+
+		return $this->callApi('companies', 'PATCHALREADYFORMATED', $body, array(), 'ereporting_vat_regime');
+	}
+
+	/**
+	 * Send B2C transactions (POST b2c_transactions). The platform answers each one with its id.
+	 *
+	 * @param array<int,array<string,mixed>>	$transactions	Transactions, as built by EInvoicingEReporting
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingSendB2CTransactions($transactions)
+	{
+		return $this->callApi('b2c_transactions', 'POSTALREADYFORMATED', json_encode(array('data' => array_values($transactions))), array(), 'ereporting_b2c_transactions');
+	}
+
+	/**
+	 * Send B2C payments (POST b2c_payments). The platform answers each one with its id.
+	 *
+	 * @param array<int,array<string,mixed>>	$payments		Payments, as built by EInvoicingEReporting
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingSendB2CPayments($payments)
+	{
+		return $this->callApi('b2c_payments', 'POSTALREADYFORMATED', json_encode(array('data' => array_values($payments))), array(), 'ereporting_b2c_payments');
+	}
+
+	/**
+	 * Get the flux 10 XML the platform will send for the period holding a date (GET ereportings/preview).
+	 *
+	 * @param string	$date		Day of the period, 'YYYY-MM-DD'
+	 * @param string	$kind		'transaction' or 'payment'
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingPreview($date, $kind)
+	{
+		$query = http_build_query(array('date' => $date, 'kind' => $kind, 'role_code' => 'SE'));
+
+		return $this->callApi('ereportings/preview?' . $query, 'GET', false, array('Accept' => 'application/xml'), 'ereporting_preview');
+	}
+
+	/**
+	 * List the e-reportings already sent to the tax administration, newest first (GET ereportings).
+	 *
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingList()
+	{
+		return $this->callApi('ereportings?order=desc', 'GET', false, array(), 'ereporting_list');
 	}
 }

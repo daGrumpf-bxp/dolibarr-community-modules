@@ -1436,3 +1436,40 @@ EInvoicingUntdid4451TRR=Requested tariff
 EInvoicingUntdid4451TXD=Tax declaration
 EInvoicingUntdid4451WHI=Warehouse instruction/information
 EInvoicingUntdid4451ZZZ=Mutually defined
+
+#
+# E-reporting
+#
+EReporting=E-reporting
+EReportingHelp=Sales that are not e-invoiced (private individuals, point of sale) are reported to the tax administration by the Approved Platform: send it each sale, and the cash-ins of the operations whose VAT is due on collection. The platform aggregates them and sends the e-reporting (flux 10) on the schedule of your VAT regime.
+EReportingNotSupportedByAP=Your Approved Platform does not take the e-reporting data through the API used by this module.
+EReportingVatRegime=VAT regime
+EReportingVatOnDebits=VAT on debits option
+EReportingInSetup=In the setup of Dolibarr
+EReportingOnAP=On the Approved Platform
+EReportingRegimeMonthly=Normal regime, monthly return
+EReportingRegimeQuarterly=Normal regime, quarterly return
+EReportingRegimeSimplified=Simplified regime (annual return)
+EReportingRegimeExemption=VAT exemption (franchise en base)
+EReportingVatRegimeMissing=Not defined: set the VAT return frequency in the setup of the Taxes module
+EReportingVatRegimeNotSet=Not set
+EReportingVatRegimeSend=Send the VAT regime of the setup to the Approved Platform
+EReportingVatRegimeUpdated=VAT regime updated on the Approved Platform
+EReportingVatRegimeSetOnAP=This version of Dolibarr cannot update the VAT regime through the API: set it on the website of your Approved Platform.
+EReportingSetRegimeFirst=The VAT regime on the Approved Platform must match the setup of Dolibarr first
+EReportingB2CTransactions=Sales to private individuals (B2C)
+EReportingB2CPayments=Cash-ins of the B2C sales whose VAT is due on collection
+EReportingCategory=Category
+EReportingAmountReported=Amount reported
+EReportingToSend=To send
+EReportingSentId=Sent (id %s)
+EReportingSendAll=Send to the Approved Platform (%s)
+EReportingSent=%s transaction(s) and %s payment(s) sent to the Approved Platform
+EReportingB2BIntNotYet=%s sale(s) to foreign companies of this period belong to the international B2B e-reporting, not handled yet:
+EReportingPreview=E-reporting the Approved Platform will send for a date
+EReportingKind=Kind
+EReportingKindTransaction=Transactions
+EReportingKindPayment=Payments
+EReportingShowPreview=Show
+EReportingPreviewEmpty=Nothing to send for the period of this date
+EReportingSentToAdministration=E-reportings sent to the tax administration
