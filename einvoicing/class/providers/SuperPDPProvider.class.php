@@ -3215,6 +3215,51 @@ class SuperPDPProvider extends AbstractPDPProvider
 	}
 
 	/**
+	 * Ways SuperPDP takes the e-reporting: the flux 10 deposited in FRR, or each operation on its v1.beta API.
+	 *
+	 * @return string[]
+	 */
+	public function eReportingModes(): array
+	{
+		return array('aggregated', 'unitary');
+	}
+
+	/**
+	 * Platform sending the flux 10 to the tax administration, as SuperPDP writes it in its own flux 10.
+	 *
+	 * @return array{id:string,name:string}
+	 */
+	public function eReportingSender(): array
+	{
+		return array('id' => '0111', 'name' => 'SUPER PDP');
+	}
+
+	/**
+	 * SuperPDP refuses a corrective flux 10 from its client ("RE type code only used with PPF").
+	 *
+	 * @return bool
+	 */
+	public function eReportingAcceptsCorrective()
+	{
+		return false;
+	}
+
+	/**
+	 * Id of the company declaring in a flux 10 deposited on SuperPDP: its number there (SIREN in production).
+	 *
+	 * @return string
+	 */
+	public function eReportingIssuerId()
+	{
+		$company = $this->eReportingGetCompany();
+		if ((int) $company['status_code'] === 200 && is_array($company['response']) && !empty($company['response']['number'])) {
+			return (string) $company['response']['number'];
+		}
+
+		return parent::eReportingIssuerId();
+	}
+
+	/**
 	 * Read the company the platform reports for (GET companies/me), with its VAT regime.
 	 *
 	 * @return array{status_code:int,response:mixed}

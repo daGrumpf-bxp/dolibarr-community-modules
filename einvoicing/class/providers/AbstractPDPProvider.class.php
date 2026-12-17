@@ -215,7 +215,81 @@ abstract class AbstractPDPProvider
 	 */
 	public function supportsEReporting(): bool
 	{
-		return false;
+		return !empty($this->eReportingSender());
+	}
+
+	/**
+	 * Ways the platform takes the e-reporting, the default first: 'aggregated' = flux 10 built by the module and
+	 * deposited in FRR (XP Z12-013), 'unitary' = each operation sent through a proprietary API.
+	 *
+	 * @return string[]
+	 */
+	public function eReportingModes(): array
+	{
+		return array('aggregated');
+	}
+
+	/**
+	 * Platform sending the flux 10 to the tax administration (TG-3): its matricule (4 characters) and its name.
+	 *
+	 * @return array{id:string,name:string}|array{}	Empty when the matricule of the platform is not known
+	 */
+	public function eReportingSender(): array
+	{
+		return array();
+	}
+
+	/**
+	 * Tell whether the platform takes from its client a corrective flux 10 (RE) replacing a period.
+	 *
+	 * @return bool
+	 */
+	public function eReportingAcceptsCorrective()
+	{
+		return true;
+	}
+
+	/**
+	 * Id of the company declaring (TT-13) in a flux 10 deposited on the platform: its SIREN.
+	 *
+	 * @return string
+	 */
+	public function eReportingIssuerId()
+	{
+		global $mysoc;
+
+		return (string) preg_replace('/\D/', '', (string) $mysoc->idprof1);
+	}
+
+	/**
+	 * Deposit an aggregated flux 10 (POST flows, flowSyntax FRR).
+	 *
+	 * @param string	$filePath	Path of the flux 10 file
+	 * @return array{status_code:int,response:mixed}	The answer holds the flowId on success
+	 */
+	public function eReportingSendFlux10($filePath)
+	{
+		$flowInfo = array('flowSyntax' => 'FRR', 'name' => basename($filePath), 'sha256' => hash_file('sha256', $filePath));
+		$params = array('flowInfo' => json_encode($flowInfo), 'file' => new CURLFile($filePath, 'application/xml', basename($filePath)));
+
+		return $this->callApi('flows', 'POSTALREADYFORMATED', $params, array('Content-Type' => 'multipart/form-data'), 'ereporting_flux10');
+	}
+
+	/**
+	 * Read the acknowledgement of a deposited flow (GET flows/{flowId}, metadata).
+	 *
+	 * @param string	$flowId		Id of the flow
+	 * @return string	'Pending', 'Ok', 'Error'..., empty when the platform did not answer
+	 */
+	public function eReportingFlowStatus($flowId)
+	{
+		$response = $this->callApi('flows/' . rawurlencode($flowId) . '?docType=Metadata', 'GET', false, array('Accept' => 'application/octet-stream'), 'ereporting_flux10_status');
+		if ((int) $response['status_code'] !== 200) {
+			return '';
+		}
+		$data = is_array($response['response']) ? $response['response'] : json_decode((string) $response['response'], true);
+
+		return is_array($data) ? (string) ($data['acknowledgement']['status'] ?? '') : '';
 	}
 
 	/**

@@ -20,11 +20,12 @@
  * \ingroup einvoicing
  * \brief   Collect and send the e-reporting data: the sales that are not e-invoiced, and their cash-ins.
  *
- * The module sends each operation on its own; the platform aggregates them per period and sends the
- * flux 10 to the tax administration, on the schedule of the VAT regime it holds for the company.
+ * Aggregated path: the module builds the flux 10 of each period and deposits it (EReportingFlux10).
+ * Unitary path (SuperPDP): the module sends each operation, the platform aggregates them per period.
  */
 
 dol_include_once('einvoicing/class/einvoicing.class.php');
+dol_include_once('einvoicing/class/utils/EReportingFlux10.class.php');
 dol_include_once('einvoicing/lib/einvoicing.lib.php');
 require_once DOL_DOCUMENT_ROOT . '/compta/facture/class/facture.class.php';
 
@@ -121,6 +122,40 @@ class EInvoicingEReporting
 		$sql .= " AND el.syncstatus = " . EInvoicing::STATUS_IGNORE;
 		$sql .= " ORDER BY f.datef ASC, f.rowid ASC";
 
+		return $this->fetchIds($sql);
+	}
+
+	/**
+	 * List the invoices out of the e-invoicing scope that got a payment in a period, whatever their own date.
+	 *
+	 * @param int	$dateStart	First day of the period (timestamp)
+	 * @param int	$dateEnd	Last day of the period (timestamp)
+	 * @return int[]|false		Invoice ids, false on error
+	 */
+	public function fetchReportableInvoiceIdsPaidIn($dateStart, $dateEnd)
+	{
+		$sql = "SELECT DISTINCT f.rowid, f.datef FROM " . $this->db->prefix() . "facture as f";
+		$sql .= " INNER JOIN " . $this->db->prefix() . "einvoicing_extlinks as el ON el.element_id = f.rowid AND el.element_type = 'facture'";
+		$sql .= " INNER JOIN " . $this->db->prefix() . "paiement_facture as pf ON pf.fk_facture = f.rowid";
+		$sql .= " INNER JOIN " . $this->db->prefix() . "paiement as p ON p.rowid = pf.fk_paiement";
+		$sql .= " WHERE f.entity IN (" . getEntity('invoice') . ")";
+		$sql .= " AND f.fk_statut > " . Facture::STATUS_DRAFT;
+		$sql .= " AND p.datep >= '" . $this->db->idate($dateStart) . "'";
+		$sql .= " AND p.datep <= '" . $this->db->idate($dateEnd) . "'";
+		$sql .= " AND el.syncstatus = " . EInvoicing::STATUS_IGNORE;
+		$sql .= " ORDER BY f.datef ASC, f.rowid ASC";
+
+		return $this->fetchIds($sql);
+	}
+
+	/**
+	 * Run a query whose first column is an invoice id.
+	 *
+	 * @param string	$sql	Query
+	 * @return int[]|false		Ids, false on error
+	 */
+	private function fetchIds($sql)
+	{
 		$resql = $this->db->query($sql);
 		if (!$resql) {
 			$this->errors[] = $this->db->lasterror();
@@ -289,11 +324,12 @@ class EInvoicingEReporting
 	 *
 	 * @param int	$dateStart	First day of the period (timestamp)
 	 * @param int	$dateEnd	Last day of the period (timestamp)
+	 * @param bool	$byPayment	True to take the invoices paid in the period instead of the ones dated in it
 	 * @return array{invoices:array<int,array{invoice:Facture,transactions:array<string,array<string,mixed>>,sent:array<string,int>}>,payments:array<int,array{ref:string,date:int,allocations:array<int,array{invoice:Facture,amount:float}>,payment:?array<string,mixed>,sent:int}>,b2bint:Facture[]}|false
 	 */
-	public function collect($dateStart, $dateEnd)
+	public function collect($dateStart, $dateEnd, $byPayment = false)
 	{
-		$ids = $this->fetchReportableInvoiceIds($dateStart, $dateEnd);
+		$ids = $byPayment ? $this->fetchReportableInvoiceIdsPaidIn($dateStart, $dateEnd) : $this->fetchReportableInvoiceIds($dateStart, $dateEnd);
 		if ($ids === false) {
 			return false;
 		}
@@ -388,6 +424,188 @@ class EInvoicingEReporting
 		}
 
 		return 1;
+	}
+
+	/**
+	 * Directory keeping the flux 10 files of a period and the log of their deposits.
+	 *
+	 * @param string	$kind		EInvoicingEReportingFlux10::KIND_*
+	 * @param int		$dateStart	First second of the period
+	 * @param int		$dateEnd	Last second of the period
+	 * @return string
+	 */
+	public static function flux10Dir($kind, $dateStart, $dateEnd)
+	{
+		global $conf;
+
+		return $conf->einvoicing->dir_output . '/ereporting/' . $kind . '_' . dol_print_date($dateStart, '%Y%m%d', 'tzserver') . '_' . dol_print_date($dateEnd, '%Y%m%d', 'tzserver');
+	}
+
+	/**
+	 * Read the log of the flux 10 deposited for a period, oldest first.
+	 *
+	 * @param string	$kind		EInvoicingEReportingFlux10::KIND_*
+	 * @param int		$dateStart	First second of the period
+	 * @param int		$dateEnd	Last second of the period
+	 * @return array<int,array{typecode:string,id:string,file:string,flowid:string,fingerprint:string,date:int,status:string}>
+	 */
+	public static function readFlux10Log($kind, $dateStart, $dateEnd)
+	{
+		$path = self::flux10Dir($kind, $dateStart, $dateEnd) . '/log.json';
+		$log = is_readable($path) ? json_decode((string) file_get_contents($path), true) : null;
+
+		return is_array($log) ? $log : array();
+	}
+
+	/**
+	 * Aggregate what a period holds and tell what to deposit for it.
+	 *
+	 * @param string	$kind		EInvoicingEReportingFlux10::KIND_*
+	 * @param int		$dateStart	First second of the period
+	 * @param int		$dateEnd	Last second of the period
+	 * @return array{rows:array<string,array<string,mixed>>,refused:string[],fingerprint:string,log:array<int,array<string,mixed>>,typecode:string}|false	typecode empty when the platform already has these data
+	 */
+	public function prepareFlux10($kind, $dateStart, $dateEnd)
+	{
+		$isPayment = ($kind === EInvoicingEReportingFlux10::KIND_PAYMENT);
+		$collected = $this->collect($dateStart, $dateEnd, $isPayment);
+		if ($collected === false) {
+			return false;
+		}
+		$refused = array();
+		$rows = $isPayment ? EInvoicingEReportingFlux10::aggregatePayments($collected['payments'], $dateStart, $dateEnd, $refused) : EInvoicingEReportingFlux10::aggregateTransactions($collected['invoices'], $dateStart, $dateEnd);
+		$fingerprint = EInvoicingEReportingFlux10::fingerprint($rows);
+
+		// The last deposit the platform did not reject is the one the administration holds
+		$log = self::readFlux10Log($kind, $dateStart, $dateEnd);
+		$held = null;
+		foreach ($log as $deposit) {
+			if ($deposit['status'] !== 'Error') {
+				$held = $deposit;
+			}
+		}
+		$typecode = EInvoicingEReportingFlux10::TYPE_INITIAL;
+		if ($held !== null) {
+			$typecode = ($held['fingerprint'] === $fingerprint) ? '' : EInvoicingEReportingFlux10::TYPE_CORRECTIVE;
+		}
+
+		return array('rows' => $rows, 'refused' => $refused, 'fingerprint' => $fingerprint, 'log' => $log, 'typecode' => $typecode);
+	}
+
+	/**
+	 * Build, validate and deposit the flux 10 of a period: IN the first time, RE when its data changed since.
+	 *
+	 * @param AbstractPDPProvider	$provider	Approved Platform
+	 * @param string				$kind		EInvoicingEReportingFlux10::KIND_*
+	 * @param int					$dateStart	First second of the period
+	 * @param int					$dateEnd	Last second of the period
+	 * @return int		1 deposited, 0 nothing to deposit, -1 on error (message in $this->errors)
+	 */
+	public function sendFlux10($provider, $kind, $dateStart, $dateEnd)
+	{
+		global $langs, $mysoc;
+
+		// Rule G7.43: a period is reported once it is over
+		if (dol_now() <= $dateEnd) {
+			$this->errors[] = $langs->trans('EReportingPeriodNotOver');
+			return -1;
+		}
+		$prepared = $this->prepareFlux10($kind, $dateStart, $dateEnd);
+		if ($prepared === false) {
+			return -1;
+		}
+		if ($prepared['typecode'] === '' || ($prepared['typecode'] === EInvoicingEReportingFlux10::TYPE_INITIAL && empty($prepared['rows']))) {
+			return 0;
+		}
+		if ($prepared['typecode'] === EInvoicingEReportingFlux10::TYPE_CORRECTIVE && !$provider->eReportingAcceptsCorrective()) {
+			$this->errors[] = $langs->trans('EReportingCorrectiveRefusedByAP');
+			return -1;
+		}
+		$sender = $provider->eReportingSender();
+		$header = array(
+			'id' => $provider->generateUuidV4(),
+			'typecode' => $prepared['typecode'],
+			'datetime' => dol_now(),
+			'sender_id' => (string) ($sender['id'] ?? ''),
+			'sender_name' => (string) ($sender['name'] ?? ''),
+			'issuer_id' => $provider->eReportingIssuerId(),
+			'issuer_name' => (string) $mysoc->name,
+		);
+		$xml = EInvoicingEReportingFlux10::build($kind, $prepared['rows'], $dateStart, $dateEnd, $header);
+		$errors = EInvoicingEReportingFlux10::validate($xml);
+		if (!empty($errors)) {
+			$this->errors = array_merge($this->errors, $errors);
+			return -1;
+		}
+
+		$dir = self::flux10Dir($kind, $dateStart, $dateEnd);
+		$file = 'flux10_' . $header['typecode'] . '_' . dol_print_date($header['datetime'], '%Y%m%d%H%M%S', 'tzserver') . '.xml';
+		if (dol_mkdir($dir) < 0 || file_put_contents($dir . '/' . $file, $xml) === false) {
+			$this->errors[] = $langs->trans('ErrorFailToCreateFile', $file);
+			return -1;
+		}
+		$response = $provider->eReportingSendFlux10($dir . '/' . $file);
+		$flowId = is_array($response['response']) ? (string) ($response['response']['flowId'] ?? '') : '';
+		if (!in_array((int) $response['status_code'], array(200, 202), true) || $flowId === '') {
+			$this->errors[] = $file . ': ' . self::responseMessage($response);
+			return -1;
+		}
+
+		$log = $prepared['log'];
+		$log[] = array('typecode' => $header['typecode'], 'id' => $header['id'], 'file' => $file, 'flowid' => $flowId, 'fingerprint' => $prepared['fingerprint'], 'date' => $header['datetime'], 'status' => 'Pending');
+
+		return $this->writeFlux10Log($kind, $dateStart, $dateEnd, $log) ? 1 : -1;
+	}
+
+	/**
+	 * Read again the acknowledgement of the deposits of a period still pending.
+	 *
+	 * @param AbstractPDPProvider	$provider	Approved Platform
+	 * @param string				$kind		EInvoicingEReportingFlux10::KIND_*
+	 * @param int					$dateStart	First second of the period
+	 * @param int					$dateEnd	Last second of the period
+	 * @return array<int,array<string,mixed>>	Log of the period
+	 */
+	public function refreshFlux10Status($provider, $kind, $dateStart, $dateEnd)
+	{
+		$log = self::readFlux10Log($kind, $dateStart, $dateEnd);
+		$changed = false;
+		foreach ($log as $i => $deposit) {
+			if ($deposit['status'] === 'Pending') {
+				$status = $provider->eReportingFlowStatus($deposit['flowid']);
+				if ($status !== '' && $status !== 'Pending') {
+					$log[$i]['status'] = $status;
+					$changed = true;
+				}
+			}
+		}
+		if ($changed) {
+			$this->writeFlux10Log($kind, $dateStart, $dateEnd, $log);
+		}
+
+		return $log;
+	}
+
+	/**
+	 * Write the log of the flux 10 deposited for a period.
+	 *
+	 * @param string	$kind		EInvoicingEReportingFlux10::KIND_*
+	 * @param int		$dateStart	First second of the period
+	 * @param int		$dateEnd	Last second of the period
+	 * @param array<int,array<string,mixed>>	$log	Log
+	 * @return bool
+	 */
+	private function writeFlux10Log($kind, $dateStart, $dateEnd, $log)
+	{
+		global $langs;
+
+		$dir = self::flux10Dir($kind, $dateStart, $dateEnd);
+		if (dol_mkdir($dir) < 0 || file_put_contents($dir . '/log.json', json_encode($log, JSON_PRETTY_PRINT)) === false) {
+			$this->errors[] = $langs->trans('ErrorFailToCreateFile', 'log.json');
+			return false;
+		}
+
+		return true;
 	}
 
 	/**

@@ -37,6 +37,7 @@ if (!file_exists($dolibarrHtdocs . '/master.inc.php')) {
 require_once $dolibarrHtdocs . '/master.inc.php';
 require_once DOL_DOCUMENT_ROOT . '/societe/class/societe.class.php';
 require_once DOL_DOCUMENT_ROOT . '/compta/facture/class/facture.class.php';
+require_once DOL_DOCUMENT_ROOT . '/core/lib/files.lib.php';
 dol_include_once('einvoicing/class/utils/EReporting.class.php');
 dol_include_once('einvoicing/class/providers/TestPDPProvider.class.php');
 require_once __DIR__ . '/CommonClassTestCompat.inc.php';
@@ -73,6 +74,78 @@ class EReportingRecordingProvider extends TestPDPProvider
 		}
 
 		return array('status_code' => 200, 'response' => array('data' => $data));
+	}
+
+	/** @var string[] Flux 10 deposited */
+	public $flux10 = array();
+
+	/** @var bool */
+	public $acceptsCorrective = true;
+
+	/**
+	 * Matricule of the platform.
+	 *
+	 * @return array{id:string,name:string}
+	 */
+	public function eReportingSender(): array
+	{
+		return array('id' => '0111', 'name' => 'TEST PDP');
+	}
+
+	/**
+	 * Id of the company declaring.
+	 *
+	 * @return string
+	 */
+	public function eReportingIssuerId()
+	{
+		return '315143296';
+	}
+
+	/**
+	 * Whether a corrective file is taken.
+	 *
+	 * @return bool
+	 */
+	public function eReportingAcceptsCorrective()
+	{
+		return $this->acceptsCorrective;
+	}
+
+	/**
+	 * Record the flux 10 deposited and answer with a flow id.
+	 *
+	 * @param string	$filePath	Path of the flux 10
+	 * @return array{status_code:int,response:mixed}
+	 */
+	public function eReportingSendFlux10($filePath)
+	{
+		$this->flux10[] = (string) file_get_contents($filePath);
+
+		return array('status_code' => 202, 'response' => array('flowId' => 'frr_' . count($this->flux10)));
+	}
+}
+
+
+/**
+ * E-reporting whose collection is a fixture, the payments of a past month.
+ */
+class EReportingFixedCollection extends EInvoicingEReporting
+{
+	/** @var array<int,array<string,mixed>> */
+	public $payments = array();
+
+	/**
+	 * Collection of the fixture.
+	 *
+	 * @param int	$dateStart	First day of the period
+	 * @param int	$dateEnd	Last day of the period
+	 * @param bool	$byPayment	Invoices paid in the period
+	 * @return array{invoices:array<int,mixed>,payments:array<int,mixed>,b2bint:array<int,mixed>}
+	 */
+	public function collect($dateStart, $dateEnd, $byPayment = false)
+	{
+		return array('invoices' => array(), 'payments' => $this->payments, 'b2bint' => array());
 	}
 }
 
@@ -337,5 +410,65 @@ class EReportingTest extends CommonClassTest
 
 		$einvoicing = new EInvoicing($db);
 		$this->assertNull($einvoicing->getExtraFieldValue($invoice->id, 'facture', EInvoicingEReporting::PROP_TRANSACTIONS));
+	}
+
+	/**
+	 * A past period is deposited IN once; the same data are not deposited again; changed data go as RE,
+	 * unless the platform refuses a corrective file from its client.
+	 *
+	 * @return void
+	 */
+	public function testSendFlux10InitialThenCorrective()
+	{
+		global $db, $conf;
+
+		if (!isset($conf->einvoicing)) {
+			$conf->einvoicing = new stdClass();
+		}
+		$savedDir = $conf->einvoicing->dir_output ?? null;
+		$conf->einvoicing->dir_output = sys_get_temp_dir() . '/phpunit-ereporting-' . getmypid();
+		$start = dol_mktime(0, 0, 0, 11, 1, 2025);
+		$end = dol_mktime(23, 59, 59, 11, 30, 2025);
+		$ereporting = new EReportingFixedCollection($db);
+		$ereporting->payments = array(7 => array('ref' => 'P7', 'date' => dol_mktime(12, 0, 0, 11, 5, 2025), 'payment' => array('date' => '2025-11-05', 'subtotals' => array(array('tax_percent' => '20.00', 'amount' => '120.00', 'currency_code' => 'EUR')))));
+		$provider = new EReportingRecordingProvider($db);
+		$kind = EInvoicingEReportingFlux10::KIND_PAYMENT;
+
+		$this->assertSame(1, $ereporting->sendFlux10($provider, $kind, $start, $end), implode(' ', $ereporting->errors));
+		$this->assertStringContainsString('<TypeCode>IN</TypeCode>', $provider->flux10[0]);
+		$this->assertSame(0, $ereporting->sendFlux10($provider, $kind, $start, $end), 'Same data: nothing deposited again');
+
+		$ereporting->payments[7]['payment']['subtotals'][0]['amount'] = '150.00';
+		$provider->acceptsCorrective = false;
+		$this->assertSame(-1, $ereporting->sendFlux10($provider, $kind, $start, $end));
+		$this->assertCount(1, $provider->flux10);
+		$provider->acceptsCorrective = true;
+		$this->assertSame(1, $ereporting->sendFlux10($provider, $kind, $start, $end));
+		$this->assertStringContainsString('<TypeCode>RE</TypeCode>', $provider->flux10[1]);
+		$this->assertStringContainsString('<Amount>150.00</Amount>', $provider->flux10[1]);
+
+		$log = EInvoicingEReporting::readFlux10Log($kind, $start, $end);
+		$this->assertSame(array('IN', 'RE'), array_column($log, 'typecode'));
+		$this->assertSame(array('frr_1', 'frr_2'), array_column($log, 'flowid'));
+		$this->assertFileExists(EInvoicingEReporting::flux10Dir($kind, $start, $end) . '/' . $log[1]['file']);
+
+		dol_delete_dir_recursive($conf->einvoicing->dir_output);
+		$conf->einvoicing->dir_output = $savedDir;
+	}
+
+	/**
+	 * A period not over yet is not deposited (rule G7.43).
+	 *
+	 * @return void
+	 */
+	public function testSendFlux10RefusesAPeriodNotOver()
+	{
+		global $db;
+
+		$ereporting = new EReportingFixedCollection($db);
+		$provider = new EReportingRecordingProvider($db);
+
+		$this->assertSame(-1, $ereporting->sendFlux10($provider, EInvoicingEReportingFlux10::KIND_PAYMENT, dol_now() - 86400, dol_now() + 86400));
+		$this->assertCount(0, $provider->flux10);
 	}
 }

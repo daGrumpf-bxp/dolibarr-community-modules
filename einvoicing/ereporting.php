@@ -18,10 +18,10 @@
 /**
  *   	\file       ereporting.php
  *		\ingroup    einvoicing
- *		\brief      E-reporting: send to the Approved Platform the sales that are not e-invoiced, and their cash-ins.
+ *		\brief      E-reporting: report to the Approved Platform the sales that are not e-invoiced, and their cash-ins.
  *
- *		The platform aggregates what it receives per period and sends the flux 10 to the tax
- *		administration, on the schedule of the VAT regime it holds for the company.
+ *		Aggregated mode: the module builds the flux 10 of each period and deposits it (FRR).
+ *		Unitary mode (SuperPDP): each operation is sent, the platform aggregates them.
  */
 
 // Load Dolibarr environment
@@ -59,6 +59,7 @@ if (!$res) {
  * @var Conf $conf
  * @var DoliDB $db
  * @var Translate $langs
+ * @var Societe $mysoc
  * @var User $user
  */
 include_once DOL_DOCUMENT_ROOT.'/core/class/html.form.class.php'; // @phpstan-ignore includeOnce.fileNotFound
@@ -99,24 +100,75 @@ $ereporting = new EInvoicingEReporting($db);
 $setupRegime = EInvoicingEReporting::getVatRegimeFromSetup();
 $periodParams = 'date_startday='.dol_print_date($dateStart, '%d').'&date_startmonth='.dol_print_date($dateStart, '%m').'&date_startyear='.dol_print_date($dateStart, '%Y');
 $periodParams .= '&date_endday='.dol_print_date($dateEnd, '%d').'&date_endmonth='.dol_print_date($dateEnd, '%m').'&date_endyear='.dol_print_date($dateEnd, '%Y');
+$modes = $supported ? $provider->eReportingModes() : array();
+$mode = in_array(GETPOST('mode', 'aZ09'), $modes, true) ? GETPOST('mode', 'aZ09') : ($modes[0] ?? '');
+
+// Aggregated mode: one period of the VAT regime calendar, the one before the current one by default
+$kind = (GETPOST('kind', 'aZ09') === EInvoicingEReportingFlux10::KIND_PAYMENT) ? EInvoicingEReportingFlux10::KIND_PAYMENT : EInvoicingEReportingFlux10::KIND_TRANSACTION;
+$refDate = dol_mktime(12, 0, 0, GETPOSTINT('refmonth'), GETPOSTINT('refday'), GETPOSTINT('refyear'));
+if (empty($refDate)) {
+	$current = EInvoicingEReportingFlux10::getPeriod($setupRegime['regime'], $kind, dol_now());
+	$refDate = is_array($current) ? $current[0] - 1 : dol_now();
+}
+$period = EInvoicingEReportingFlux10::getPeriod($setupRegime['regime'], $kind, $refDate);
+$aggParams = 'mode=aggregated&kind='.$kind.'&refday='.dol_print_date($refDate, '%d').'&refmonth='.dol_print_date($refDate, '%m').'&refyear='.dol_print_date($refDate, '%Y');
 
 
 /*
  * Actions
  */
 
-if ($supported && $permissiontowrite && $action == 'setregime') {
+if ($mode === 'aggregated' && is_array($period) && $action == 'flux10send' && $permissiontowrite) {
+	$res = $ereporting->sendFlux10($provider, $kind, $period[0], $period[1]);
+	if ($res > 0) {
+		setEventMessages($langs->trans('EReportingFlux10Deposited'), null);
+	} elseif ($res == 0) {
+		setEventMessages($langs->trans('EReportingFlux10NothingToSend'), null, 'warnings');
+	} else {
+		setEventMessages('', $ereporting->errors, 'errors');
+	}
+	header('Location: '.$_SERVER['PHP_SELF'].'?'.$aggParams);
+	exit;
+}
+
+if ($mode === 'aggregated' && is_array($period) && in_array($action, array('flux10preview', 'flux10file'), true)) {
+	if ($action == 'flux10file') {
+		// A flux 10 already deposited for this period
+		$file = GETPOST('file', 'alphanohtml');
+		$path = EInvoicingEReporting::flux10Dir($kind, $period[0], $period[1]).'/'.$file;
+		$xml = (preg_match('/^flux10_(IN|RE)_\d{14}\.xml$/', $file) && is_readable($path)) ? (string) file_get_contents($path) : '';
+	} else {
+		// What would be deposited now, not validated against the XSD so that it can be inspected anyway
+		$prepared = $ereporting->prepareFlux10($kind, $period[0], $period[1]);
+		$sender = $provider->eReportingSender();
+		$file = 'flux10_preview_'.$kind.'.xml';
+		$xml = ($prepared === false) ? '' : EInvoicingEReportingFlux10::build($kind, $prepared['rows'], $period[0], $period[1], array(
+			'id' => $provider->generateUuidV4(), 'typecode' => ($prepared['typecode'] !== '' ? $prepared['typecode'] : EInvoicingEReportingFlux10::TYPE_INITIAL),
+			'datetime' => dol_now(), 'sender_id' => (string) ($sender['id'] ?? ''), 'sender_name' => (string) ($sender['name'] ?? ''),
+			'issuer_id' => $provider->eReportingIssuerId(), 'issuer_name' => (string) $mysoc->name,
+		));
+	}
+	if ($xml !== '') {
+		top_httphead('application/xml');
+		header('Content-Disposition: attachment; filename="'.$file.'"');
+		print $xml;
+		exit;
+	}
+	setEventMessages($langs->trans('ErrorFileNotFound', $file), null, 'errors');
+}
+
+if ($mode === 'unitary' && $permissiontowrite && $action == 'setregime') {
 	$response = $provider->eReportingSetVatRegime($setupRegime['regime'], $setupRegime['ondebits']);
 	if ((int) $response['status_code'] === 200) {
 		setEventMessages($langs->trans('EReportingVatRegimeUpdated'), null);
 	} else {
 		setEventMessages($langs->trans(EInvoicingEReporting::responseMessage($response)), null, 'errors');
 	}
-	header('Location: '.$_SERVER['PHP_SELF'].'?'.$periodParams);
+	header('Location: '.$_SERVER['PHP_SELF'].'?mode=unitary&'.$periodParams);
 	exit;
 }
 
-if ($supported && $permissiontowrite && $action == 'send') {
+if ($mode === 'unitary' && $permissiontowrite && $action == 'send') {
 	$collected = $ereporting->collect($dateStart, $dateEnd);
 	$nbTransactions = 0;
 	$nbPayments = 0;
@@ -132,7 +184,7 @@ if ($supported && $permissiontowrite && $action == 'send') {
 	if (!empty($ereporting->errors)) {
 		setEventMessages('', $ereporting->errors, 'errors');
 	}
-	header('Location: '.$_SERVER['PHP_SELF'].'?'.$periodParams);
+	header('Location: '.$_SERVER['PHP_SELF'].'?mode=unitary&'.$periodParams);
 	exit;
 }
 
@@ -146,7 +198,6 @@ $form = new Form($db);
 llxHeader('', $langs->trans('EReporting'), '', '', 0, 0, '', '', '', 'mod-einvoicing page-ereporting');
 
 print load_fiche_titre($langs->trans('EReporting'), '', 'einvoicing.png@einvoicing');
-print '<span class="opacitymedium">'.$langs->trans('EReportingHelp').'</span><br><br>';
 
 if (!$supported) {
 	print info_admin($langs->trans('EReportingNotSupportedByAP'));
@@ -155,8 +206,120 @@ if (!$supported) {
 	exit;
 }
 
-// VAT regime: the one of the setup, and the one the platform schedules the reports by
 $regimeLabels = array('monthly' => 'EReportingRegimeMonthly', 'quarterly' => 'EReportingRegimeQuarterly', 'simplified' => 'EReportingRegimeSimplified', 'vat_exemption' => 'EReportingRegimeExemption');
+
+// Mode: aggregated (flux 10 built here) or unitary (each operation sent, aggregated by the platform)
+if (count($modes) > 1) {
+	print '<div class="tabsAction" style="text-align: left">';
+	foreach ($modes as $oneMode) {
+		print '<a class="butAction'.($oneMode === $mode ? ' butActionDisabled' : '').'" href="'.$_SERVER['PHP_SELF'].'?mode='.$oneMode.'">'.$langs->trans('EReportingMode'.ucfirst($oneMode)).'</a>';
+	}
+	print '</div>';
+}
+
+if ($mode === 'aggregated') {
+	print '<span class="opacitymedium">'.$langs->trans('EReportingHelpAggregated').'</span><br><br>';
+	print '<div class="div-table-responsive-no-min"><table class="noborder centpercent">';
+	print '<tr class="liste_titre"><td>'.$langs->trans('EReportingVatRegime').'</td><td>'.$langs->trans('EReportingInSetup').'</td></tr>';
+	print '<tr class="oddeven"><td>'.$langs->trans('EReportingVatRegime').'</td>';
+	print '<td>'.($setupRegime['regime'] !== '' ? $langs->trans($regimeLabels[$setupRegime['regime']]) : '<span class="error">'.$langs->trans('EReportingVatRegimeMissing').'</span>').'</td></tr>';
+	print '<tr class="oddeven"><td>'.$langs->trans('EReportingVatOnDebits').'</td><td>'.yn($setupRegime['ondebits']).'</td></tr>';
+	print '</table></div><br>';
+
+	// Period of the calendar of the VAT regime holding the chosen day
+	print '<form method="GET" action="'.$_SERVER['PHP_SELF'].'"><input type="hidden" name="mode" value="aggregated">';
+	print $form->selectarray('kind', array(EInvoicingEReportingFlux10::KIND_TRANSACTION => $langs->trans('EReportingB2CTransactions'), EInvoicingEReportingFlux10::KIND_PAYMENT => $langs->trans('EReportingB2CPayments')), $kind);
+	print ' '.$langs->trans('EReportingPeriodOf').' '.$form->selectDate($refDate, 'ref', 0, 0, 0, '', 1, 0);
+	print ' <input type="submit" class="button small" value="'.dol_escape_htmltag($langs->trans('Refresh')).'">';
+	print '</form><br>';
+
+	if (!is_array($period)) {
+		print info_admin($langs->trans('EReportingVatRegimeMissing'), 0, 0, 'warning');
+		llxFooter();
+		$db->close();
+		exit;
+	}
+	print load_fiche_titre($langs->trans('Period').' : '.dol_print_date($period[0], 'day').' - '.dol_print_date($period[1], 'day'), '', '');
+
+	$prepared = $ereporting->prepareFlux10($kind, $period[0], $period[1]);
+	if ($prepared === false) {
+		setEventMessages('', $ereporting->errors, 'errors');
+		$prepared = array('rows' => array(), 'refused' => array(), 'typecode' => '', 'log' => array());
+	}
+	$dayOf = function ($ymd) {
+		return dol_print_date(dol_mktime(12, 0, 0, (int) substr($ymd, 4, 2), (int) substr($ymd, 6, 2), (int) substr($ymd, 0, 4)), 'day');
+	};
+	print '<div class="div-table-responsive-no-min"><table class="noborder centpercent">';
+	if ($kind === EInvoicingEReportingFlux10::KIND_PAYMENT) {
+		print '<tr class="liste_titre"><td>'.$langs->trans('Date').'</td><td class="right">'.$langs->trans('VATRate').'</td><td class="right">'.$langs->trans('EReportingAmountReported').'</td></tr>';
+		foreach ($prepared['rows'] as $row) {
+			foreach ($row['rates'] as $rate => $amount) {
+				print '<tr class="oddeven"><td>'.$dayOf($row['date']).'</td><td class="right">'.vatrate($rate, true).'</td><td class="right">'.price($amount).'</td></tr>';
+			}
+		}
+		$nbCols = 3;
+	} else {
+		print '<tr class="liste_titre"><td>'.$langs->trans('Date').'</td><td>'.$langs->trans('EReportingCategory').'</td><td class="right">'.$langs->trans('EReportingTransactionsCount').'</td>';
+		print '<td class="right">'.$langs->trans('VATRate').'</td><td class="right">'.$langs->trans('AmountHT').'</td><td class="right">'.$langs->trans('AmountVAT').'</td></tr>';
+		foreach ($prepared['rows'] as $row) {
+			foreach ($row['rates'] as $rate => $amounts) {
+				print '<tr class="oddeven"><td>'.$dayOf($row['date']).'</td><td>'.dol_escape_htmltag($row['category'].($row['duecode'] !== '' ? ' ('.$row['duecode'].')' : '')).'</td>';
+				print '<td class="right">'.(int) $row['count'].'</td><td class="right">'.vatrate($rate, true).'</td><td class="right">'.price($amounts['ht']).'</td><td class="right">'.price($amounts['tva']).'</td></tr>';
+			}
+		}
+		$nbCols = 6;
+	}
+	if (empty($prepared['rows'])) {
+		print '<tr class="oddeven"><td colspan="'.$nbCols.'"><span class="opacitymedium">'.$langs->trans('None').'</span></td></tr>';
+	}
+	print '</table></div>';
+	if (!empty($prepared['refused'])) {
+		print info_admin($langs->trans('EReportingRefusedNegative').' '.dol_escape_htmltag(implode(', ', $prepared['refused'])), 0, 0, 'warning');
+	}
+
+	// Deposit: IN the first time, RE when the data of the period changed since (if the platform takes it)
+	$refusal = '';
+	if (dol_now() <= $period[1]) {
+		$refusal = $langs->trans('EReportingPeriodNotOver');
+	} elseif ($prepared['typecode'] === '' || (empty($prepared['rows']) && $prepared['typecode'] === EInvoicingEReportingFlux10::TYPE_INITIAL)) {
+		$refusal = $langs->trans('EReportingFlux10NothingToSend');
+	} elseif ($prepared['typecode'] === EInvoicingEReportingFlux10::TYPE_CORRECTIVE && !$provider->eReportingAcceptsCorrective()) {
+		$refusal = $langs->trans('EReportingCorrectiveRefusedByAP');
+	} elseif (!$permissiontowrite) {
+		$refusal = $langs->trans('NotEnoughPermissions');
+	}
+	$label = $langs->trans('EReportingFlux10Deposit', $prepared['typecode'] !== '' ? $prepared['typecode'] : EInvoicingEReportingFlux10::TYPE_INITIAL);
+	print '<div class="tabsAction">';
+	print '<a class="butAction" href="'.$_SERVER['PHP_SELF'].'?action=flux10preview&token='.newToken().'&'.$aggParams.'">'.$langs->trans('EReportingFlux10Download').'</a>';
+	if ($refusal === '') {
+		print '<a class="butAction" href="'.$_SERVER['PHP_SELF'].'?action=flux10send&token='.newToken().'&'.$aggParams.'">'.$label.'</a>';
+	} else {
+		print '<span class="butActionRefused classfortooltip" title="'.dol_escape_htmltag($refusal).'">'.$label.'</span>';
+	}
+	print '</div>';
+
+	// Deposits of the period and their acknowledgement by the platform
+	$log = $ereporting->refreshFlux10Status($provider, $kind, $period[0], $period[1]);
+	print load_fiche_titre($langs->trans('EReportingFlux10Log'), '', '');
+	print '<div class="div-table-responsive-no-min"><table class="noborder centpercent">';
+	print '<tr class="liste_titre"><td>'.$langs->trans('Date').'</td><td>'.$langs->trans('Type').'</td><td>'.$langs->trans('File').'</td><td>flowId</td><td>'.$langs->trans('Status').'</td></tr>';
+	foreach (array_reverse($log) as $deposit) {
+		print '<tr class="oddeven"><td>'.dol_print_date($deposit['date'], 'dayhour').'</td><td>'.dol_escape_htmltag($deposit['typecode']).'</td>';
+		print '<td><a href="'.$_SERVER['PHP_SELF'].'?action=flux10file&token='.newToken().'&file='.urlencode($deposit['file']).'&'.$aggParams.'">'.dol_escape_htmltag($deposit['file']).'</a></td>';
+		print '<td>'.dol_escape_htmltag($deposit['flowid']).'</td><td>'.dol_escape_htmltag($deposit['status']).'</td></tr>';
+	}
+	if (empty($log)) {
+		print '<tr class="oddeven"><td colspan="5"><span class="opacitymedium">'.$langs->trans('None').'</span></td></tr>';
+	}
+	print '</table></div>';
+
+	llxFooter();
+	$db->close();
+	exit;
+}
+
+// Unitary mode. VAT regime: the one of the setup, and the one the platform schedules the reports by
+print '<span class="opacitymedium">'.$langs->trans('EReportingHelp').'</span><br><br>';
 $company = $provider->eReportingGetCompany();
 $apRegime = ((int) $company['status_code'] === 200 && is_array($company['response'])) ? (string) ($company['response']['vat_regime'] ?? '') : '';
 $apOnDebits = ((int) $company['status_code'] === 200 && is_array($company['response'])) ? !empty($company['response']['has_vat_on_debits']) : false;
@@ -169,12 +332,12 @@ print '<td>'.($apRegime !== '' ? $langs->trans($regimeLabels[$apRegime] ?? $apRe
 print '<tr class="oddeven"><td>'.$langs->trans('EReportingVatOnDebits').'</td><td>'.yn($setupRegime['ondebits']).'</td><td>'.yn($apOnDebits).'</td></tr>';
 print '</table></div>';
 if ($setupRegime['regime'] !== '' && ($setupRegime['regime'] !== $apRegime || $setupRegime['ondebits'] !== $apOnDebits)) {
-	print '<div class="right"><a class="butAction'.($permissiontowrite ? '' : 'Refused classfortooltip').'" href="'.($permissiontowrite ? $_SERVER['PHP_SELF'].'?action=setregime&token='.newToken().'&'.$periodParams : '#').'">'.$langs->trans('EReportingVatRegimeSend').'</a></div>';
+	print '<div class="right"><a class="butAction'.($permissiontowrite ? '' : 'Refused classfortooltip').'" href="'.($permissiontowrite ? $_SERVER['PHP_SELF'].'?mode=unitary&action=setregime&token='.newToken().'&'.$periodParams : '#').'">'.$langs->trans('EReportingVatRegimeSend').'</a></div>';
 }
 print '<br>';
 
 // Period
-print '<form method="GET" action="'.$_SERVER['PHP_SELF'].'">';
+print '<form method="GET" action="'.$_SERVER['PHP_SELF'].'"><input type="hidden" name="mode" value="unitary">';
 print $langs->trans('Period').' : '.$form->selectDate($dateStart, 'date_start', 0, 0, 0, '', 1, 0).' - '.$form->selectDate($dateEnd, 'date_end', 0, 0, 0, '', 1, 0);
 print ' <input type="submit" class="button small" value="'.dol_escape_htmltag($langs->trans('Refresh')).'">';
 print '</form><br>';
@@ -233,7 +396,7 @@ if (empty($collected['payments'])) {
 print '</table></div>';
 
 if ($setupRegime['regime'] !== '' && $setupRegime['regime'] === $apRegime && $toSend > 0) {
-	print '<div class="right"><a class="butAction'.($permissiontowrite ? '' : 'Refused classfortooltip').'" href="'.($permissiontowrite ? $_SERVER['PHP_SELF'].'?action=send&token='.newToken().'&'.$periodParams : '#').'">'.$langs->trans('EReportingSendAll', $toSend).'</a></div>';
+	print '<div class="right"><a class="butAction'.($permissiontowrite ? '' : 'Refused classfortooltip').'" href="'.($permissiontowrite ? $_SERVER['PHP_SELF'].'?mode=unitary&action=send&token='.newToken().'&'.$periodParams : '#').'">'.$langs->trans('EReportingSendAll', $toSend).'</a></div>';
 } elseif ($toSend > 0) {
 	print '<div class="right"><span class="butActionRefused classfortooltip" title="'.dol_escape_htmltag($langs->trans('EReportingSetRegimeFirst')).'">'.$langs->trans('EReportingSendAll', $toSend).'</span></div>';
 }
@@ -251,7 +414,7 @@ if (!empty($collected['b2bint'])) {
 
 // What the platform will send for a period, and what it has already sent
 print load_fiche_titre($langs->trans('EReportingPreview'), '', '');
-print '<form method="GET" action="'.$_SERVER['PHP_SELF'].'">';
+print '<form method="GET" action="'.$_SERVER['PHP_SELF'].'"><input type="hidden" name="mode" value="unitary">';
 print '<input type="hidden" name="date_startday" value="'.dol_print_date($dateStart, '%d').'"><input type="hidden" name="date_startmonth" value="'.dol_print_date($dateStart, '%m').'"><input type="hidden" name="date_startyear" value="'.dol_print_date($dateStart, '%Y').'">';
 print '<input type="hidden" name="date_endday" value="'.dol_print_date($dateEnd, '%d').'"><input type="hidden" name="date_endmonth" value="'.dol_print_date($dateEnd, '%m').'"><input type="hidden" name="date_endyear" value="'.dol_print_date($dateEnd, '%Y').'">';
 print '<input type="date" name="preview_date" value="'.dol_escape_htmltag($previewDate !== '' ? $previewDate : dol_print_date(dol_now(), '%Y-%m-%d')).'"> ';
