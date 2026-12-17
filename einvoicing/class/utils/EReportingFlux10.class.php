@@ -25,6 +25,7 @@
  */
 
 require_once DOL_DOCUMENT_ROOT . '/core/lib/date.lib.php';
+dol_include_once('einvoicing/class/utils/EReportingB2BInt.class.php');
 
 
 /**
@@ -169,10 +170,11 @@ class EInvoicingEReportingFlux10
 	 * @param array<string,array<string,mixed>>	$rows	Output of aggregateTransactions() or aggregatePayments()
 	 * @param int		$dateStart	First second of the period
 	 * @param int		$dateEnd	Last second of the period
-	 * @param array{id:string,typecode:string,datetime:int,sender_id:string,sender_name:string,issuer_id:string,issuer_name:string}	$header	Transmission header
+	 * @param array{id:string,typecode:string,datetime:int,sender_id:string,sender_name:string,sender_scheme?:string,sender_role?:string,issuer_id:string,issuer_name:string,issuer_uri?:string}	$header	Transmission header
+	 * @param array<int|string,array<string,mixed>>	$unitary	B2B international entries: invoices (10.1) or their cash-ins (10.2), see EInvoicingEReportingB2BInt
 	 * @return string	XML
 	 */
-	public static function build($kind, $rows, $dateStart, $dateEnd, $header)
+	public static function build($kind, $rows, $dateStart, $dateEnd, $header, $unitary = array())
 	{
 		$dom = new DOMDocument('1.0', 'UTF-8');
 		$dom->formatOutput = true;
@@ -183,18 +185,37 @@ class EInvoicingEReportingFlux10
 		$issue = $document->appendChild($dom->createElement('IssueDateTime'));
 		self::add($dom, $issue, 'DateTimeString', dol_print_date($header['datetime'], '%Y%m%d%H%M%S', 'tzserver'));
 		self::add($dom, $document, 'TypeCode', $header['typecode']);
-		// TG-3: the platform (matricule, rule G6.22), TG-5: the company declaring, as seller (rule G7.52)
-		foreach (array('Sender' => array('sender', '0238', 'WK'), 'Issuer' => array('issuer', '0002', 'SE')) as $tag => $def) {
+		// TG-3: who deposits the file, as the provider says (eReportingSender()). TG-5: the company, SIREN in 0002
+		// (G6.26), role SE (G7.52), with its electronic address in TG-6 when it has one (optional, 0..1).
+		$parties = array(
+			'Sender' => array('sender', (string) ($header['sender_scheme'] ?? '0238'), (string) ($header['sender_role'] ?? 'WK'), ''),
+			'Issuer' => array('issuer', '0002', 'SE', (string) ($header['issuer_uri'] ?? '')),
+		);
+		foreach ($parties as $tag => $def) {
 			$party = $document->appendChild($dom->createElement($tag));
 			self::add($dom, $party, 'Id', $header[$def[0] . '_id'])->setAttribute('schemeId', $def[1]);
 			self::add($dom, $party, 'Name', $header[$def[0] . '_name']);
 			self::add($dom, $party, 'RoleCode', $def[2]);
+			if ($def[3] !== '') {
+				// TT-11 / TT-16: no schemeId attribute on URIID in the DGFiP XSD
+				$uri = $party->appendChild($dom->createElement('URIUniversalCommunication'));
+				self::add($dom, $uri, 'URIID', $def[3]);
+			}
 		}
 
 		$body = $report->appendChild($dom->createElement($kind === self::KIND_PAYMENT ? 'PaymentsReport' : 'TransactionsReport'));
 		$period = $body->appendChild($dom->createElement('ReportPeriod'));
 		self::add($dom, $period, 'StartDate', dol_print_date($dateStart, '%Y%m%d', 'tzserver'));
 		self::add($dom, $period, 'EndDate', dol_print_date($dateEnd, '%Y%m%d', 'tzserver'));
+
+		// 10.1 / 10.2 (Invoice) come before 10.3 / 10.4 (Transactions) in the same report (XSD order, rule G6.29)
+		foreach ($unitary as $entry) {
+			if ($kind === self::KIND_PAYMENT) {
+				EInvoicingEReportingB2BInt::appendPaymentNode($dom, $body, $entry);
+			} else {
+				EInvoicingEReportingB2BInt::appendInvoiceNode($dom, $body, $entry);
+			}
+		}
 
 		foreach ($rows as $row) {
 			$transactions = $body->appendChild($dom->createElement('Transactions'));
@@ -265,11 +286,13 @@ class EInvoicingEReportingFlux10
 	 * Fingerprint of the data of a report, to tell whether a period changed since it was sent.
 	 *
 	 * @param array<string,array<string,mixed>>	$rows	Output of aggregateTransactions() or aggregatePayments()
+	 * @param array<int|string,array<string,mixed>>	$unitary	B2B international entries of the period
 	 * @return string
 	 */
-	public static function fingerprint($rows)
+	public static function fingerprint($rows, $unitary = array())
 	{
-		return hash('sha256', (string) json_encode($rows));
+		// Same fingerprint as before for a period without B2B international entry: no RE for the periods already sent
+		return hash('sha256', (string) json_encode(empty($unitary) ? $rows : array($rows, $unitary)));
 	}
 
 	/**

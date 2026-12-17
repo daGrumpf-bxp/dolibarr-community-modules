@@ -2154,14 +2154,4 @@ class EsalinkPDPProvider extends AbstractPDPProvider
 
 		return ['res' => $res, 'message' => $message];
 	}
-
-	/**
-	 * Platform sending the flux 10 to the tax administration: Hubtimize writes its own Sender over ours.
-	 *
-	 * @return array{id:string,name:string}
-	 */
-	public function eReportingSender(): array
-	{
-		return array('id' => '0031', 'name' => 'ESALINK');
-	}
 }

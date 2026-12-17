@@ -230,13 +230,17 @@ abstract class AbstractPDPProvider
 	}
 
 	/**
-	 * Platform sending the flux 10 to the tax administration (TG-3): its matricule (4 characters) and its name.
+	 * Sender of a flux 10 deposited on the platform (TG-3): the depositor, SIREN in 0002, role SE (XP Z12-012
+	 * annexe A V1.5, BR-FR-EREP-03/04). The 0238 / matricule / WK block (G6.22, G7.51) is the one the platform
+	 * writes towards the PPF. A provider whose platform expects something else overrides this.
 	 *
-	 * @return array{id:string,name:string}|array{}	Empty when the matricule of the platform is not known
+	 * @return array{id:string,name:string,scheme?:string,role?:string}
 	 */
 	public function eReportingSender(): array
 	{
-		return array();
+		global $mysoc;
+
+		return array('id' => $this->eReportingIssuerId(), 'name' => (string) $mysoc->name, 'scheme' => '0002', 'role' => 'SE');
 	}
 
 	/**

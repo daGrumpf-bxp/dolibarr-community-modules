@@ -26,6 +26,8 @@
 
 dol_include_once('einvoicing/class/einvoicing.class.php');
 dol_include_once('einvoicing/class/utils/EReportingFlux10.class.php');
+dol_include_once('einvoicing/class/utils/EReportingB2BInt.class.php');
+dol_include_once('einvoicing/class/protocols/CIIProtocol.class.php');
 dol_include_once('einvoicing/lib/einvoicing.lib.php');
 require_once DOL_DOCUMENT_ROOT . '/compta/facture/class/facture.class.php';
 
@@ -107,6 +109,9 @@ class EInvoicingEReporting
 	/**
 	 * List the validated customer invoices of a period that are out of the e-invoicing scope (e-reporting).
 	 *
+	 * Only the invoices marked "Do not manage (e-reporting)" (STATUS_IGNORE): since #1341 a new invoice gets it
+	 * even when created by code. An older one left in "Unknown status" is not reported until its status is set.
+	 *
 	 * @param int	$dateStart	First day of the period (timestamp)
 	 * @param int	$dateEnd	Last day of the period (timestamp)
 	 * @return int[]|false		Invoice ids, by date, false on error
@@ -127,6 +132,8 @@ class EInvoicingEReporting
 
 	/**
 	 * List the invoices out of the e-invoicing scope that got a payment in a period, whatever their own date.
+	 *
+	 * Same selection as fetchReportableInvoiceIds(): only the invoices marked "Do not manage (e-reporting)".
 	 *
 	 * @param int	$dateStart	First day of the period (timestamp)
 	 * @param int	$dateEnd	Last day of the period (timestamp)
@@ -173,21 +180,58 @@ class EInvoicingEReporting
 	/**
 	 * Category of an invoice line (rule G1.68), empty for a line that is not an operation (title, subtotal).
 	 *
-	 * @param FactureLigne	$line		Invoice line
-	 * @param string		$country	Country code of the buyer
+	 * TNT1 = not subject to French VAT, OSS distance sales included (CGI 258 A, 259 B). Abroad (Monaco is France):
+	 * no VAT, a rate outside rule G1.24, or a distance sale to an EU individual taxed in his state (goods with
+	 * EINVOICING_EREPORTING_EU_DISTANCE_SALES_TAXED_ABROAD, e-services with SERVICE_ARE_ECOMMERCE_200238EC).
+	 * TMA1 (margin scheme) is not produced: Dolibarr does not know the margin per line.
+	 *
+	 * @param FactureLigne	$line			Invoice line
+	 * @param string		$country		Country code of the buyer
+	 * @param Societe|null	$thirdparty		Buyer, to tell an EU individual (distance sales); null to judge by the rate only
 	 * @return string
 	 */
-	public static function lineCategory($line, $country)
+	public static function lineCategory($line, $country, $thirdparty = null)
 	{
+		// Title, subtotal, free text line: not an operation, nothing to report
 		if (!in_array((int) $line->product_type, array(0, 1), true)) {
 			return '';
 		}
-		// No French VAT on a sale delivered or rendered abroad: not subject to VAT in France
-		if ($country !== 'FR' && empty((float) $line->tva_tx)) {
-			return self::CATEGORY_NOT_TAXABLE_FR;
+		$isService = ((int) $line->product_type === 1);
+		if ($country !== 'FR' && $country !== 'MC') {
+			// No VAT on the line, or a rate that is not French (rule G1.24): the operation bears no French VAT
+			if (empty((float) $line->tva_tx) || !EInvoicingEReportingB2BInt::isFrenchVatRate($line->tva_tx)) {
+				return self::CATEGORY_NOT_TAXABLE_FR;
+			}
+			// Distance sale to an EU individual taxed in the customer's state (OSS), at a rate that looks French
+			if (self::isEuDistanceSaleTaxedAbroad($thirdparty, $isService)) {
+				return self::CATEGORY_NOT_TAXABLE_FR;
+			}
 		}
 
-		return ((int) $line->product_type === 1) ? self::CATEGORY_SERVICES : self::CATEGORY_GOODS;
+		return $isService ? self::CATEGORY_SERVICES : self::CATEGORY_GOODS;
+	}
+
+	/**
+	 * Tell whether a sale to a thirdparty is a distance sale taxed in the member state of the customer (OSS).
+	 *
+	 * Only an individual (B2C) of another EU member state; the setup of the company says whether its
+	 * distance sales are taxed abroad (see lineCategory()).
+	 *
+	 * @param Societe|null	$thirdparty		Buyer
+	 * @param bool			$isService		True for a service line
+	 * @return bool
+	 */
+	public static function isEuDistanceSaleTaxedAbroad($thirdparty, $isService)
+	{
+		if (!is_object($thirdparty) || $thirdparty->isACompany() || !$thirdparty->isInEEC()) {
+			return false;
+		}
+		if ($isService) {
+			// Electronic services: Dolibarr itself proposes the VAT of the customer's state with this option
+			return getDolGlobalString('SERVICE_ARE_ECOMMERCE_200238EC') !== '';
+		}
+
+		return getDolGlobalString('EINVOICING_EREPORTING_EU_DISTANCE_SALES_TAXED_ABROAD') !== '';
 	}
 
 	/**
@@ -205,16 +249,20 @@ class EInvoicingEReporting
 		$country = (string) $invoice->thirdparty->country_code;
 		$byCategory = array();
 		foreach ($invoice->lines as $line) {
-			$category = self::lineCategory($line, $country);
+			$category = self::lineCategory($line, $country, $invoice->thirdparty);
 			if ($category === '') {
 				continue;
 			}
-			$rate = (string) price2num($line->tva_tx, 'MU');
+			// TNT1: the base alone, at 0 % and without VAT. The foreign VAT of an OSS sale is not French VAT and
+			// its rate is outside the list of rule G1.24 (TT-86); the general file 2.3.3 asks the same for a
+			// foreign VAT in 10.1 (HT amount only, rate 0).
+			$notTaxable = ($category === self::CATEGORY_NOT_TAXABLE_FR);
+			$rate = $notTaxable ? '0' : (string) price2num($line->tva_tx, 'MU');
 			if (!isset($byCategory[$category][$rate])) {
 				$byCategory[$category][$rate] = array('ht' => 0.0, 'tva' => 0.0);
 			}
 			$byCategory[$category][$rate]['ht'] += (float) $line->total_ht;
-			$byCategory[$category][$rate]['tva'] += (float) $line->total_tva;
+			$byCategory[$category][$rate]['tva'] += $notTaxable ? 0.0 : (float) $line->total_tva;
 		}
 
 		$date = dol_print_date($invoice->date, '%Y-%m-%d', 'tzserver');
@@ -297,8 +345,15 @@ class EInvoicingEReporting
 			if (empty($totalTtc)) {
 				continue;
 			}
+			$country = is_object($invoice->thirdparty) ? (string) $invoice->thirdparty->country_code : '';
 			foreach ($invoice->lines as $line) {
 				if (!self::isLineTaxedOnCollection($invoice, $line)) {
+					continue;
+				}
+				// A line not subject to French VAT (TNT1: export, OSS sale) has no French VAT due on collection:
+				// nothing to report in 10.2 / 10.4 (CGI art. 290 A; general file 2.3.2), and a foreign rate would
+				// break rule G1.24 (TT-93 / TT-97)
+				if (self::lineCategory($line, $country, $invoice->thirdparty) === self::CATEGORY_NOT_TAXABLE_FR) {
 					continue;
 				}
 				$rate = (string) price2num($line->tva_tx, 'MU');
@@ -325,7 +380,7 @@ class EInvoicingEReporting
 	 * @param int	$dateStart	First day of the period (timestamp)
 	 * @param int	$dateEnd	Last day of the period (timestamp)
 	 * @param bool	$byPayment	True to take the invoices paid in the period instead of the ones dated in it
-	 * @return array{invoices:array<int,array{invoice:Facture,transactions:array<string,array<string,mixed>>,sent:array<string,int>}>,payments:array<int,array{ref:string,date:int,allocations:array<int,array{invoice:Facture,amount:float}>,payment:?array<string,mixed>,sent:int}>,b2bint:Facture[]}|false
+	 * @return array{invoices:array<int,array{invoice:Facture,transactions:array<string,array<string,mixed>>,sent:array<string,int>}>,payments:array<int,array{ref:string,date:int,allocations:array<int,array{invoice:Facture,amount:float}>,payment:?array<string,mixed>,sent:int}>,b2bint:Facture[],b2bint_invoices:array<int,array{timestamp:int,data:array<string,mixed>}>,b2bint_payments:array<int,array<string,mixed>>,b2bint_errors:string[],b2bint_payment_errors:string[]}|false
 	 */
 	public function collect($dateStart, $dateEnd, $byPayment = false)
 	{
@@ -334,8 +389,11 @@ class EInvoicingEReporting
 			return false;
 		}
 
+		global $mysoc;
+
 		$einvoicing = new EInvoicing($this->db);
-		$result = array('invoices' => array(), 'payments' => array(), 'b2bint' => array());
+		$protocol = new CIIProtocol($this->db);
+		$result = array('invoices' => array(), 'payments' => array(), 'b2bint' => array(), 'b2bint_invoices' => array(), 'b2bint_payments' => array(), 'b2bint_errors' => array(), 'b2bint_payment_errors' => array());
 		foreach ($ids as $id) {
 			$invoice = new Facture($this->db);
 			if ($invoice->fetch($id) <= 0) {
@@ -343,8 +401,20 @@ class EInvoicingEReporting
 				continue;
 			}
 			$invoice->fetch_thirdparty();
+			// Each invoice is classed in one of the three cases of the reform: a French company is e-invoiced (not
+			// here), a foreign company is B2B international, anybody else (individual, thirdparty not subject to
+			// VAT) is B2C (general file 3.7.3 to 3.7.6, notes 118 and 120: B2C always goes in 10.3 / 10.4)
 			if (!self::isB2C($invoice)) {
+				// B2B international: one entry per invoice (flux 10.1) and per cash-in (flux 10.2); an invoice
+				// that cannot be built (no buyer identifier, rule G6.28) is listed with the refused ones
 				$result['b2bint'][$id] = $invoice;
+				$built = EInvoicingEReportingB2BInt::buildInvoice($invoice, $protocol, $mysoc, $this->db, $result['b2bint_errors']);
+				if ($built !== null) {
+					$result['b2bint_invoices'][$id] = array('timestamp' => (int) $invoice->date, 'data' => $built);
+				}
+				if ($einvoicing->isCashInReportDue($invoice)) {
+					$result['b2bint_payments'] += EInvoicingEReportingB2BInt::buildPayments($this, $invoice, $einvoicing->getCashInPayments($id), $result['b2bint_payment_errors']);
+				}
 				continue;
 			}
 			$sent = json_decode((string) $einvoicing->getExtraFieldValue($id, 'facture', self::PROP_TRANSACTIONS), true);
@@ -474,7 +544,14 @@ class EInvoicingEReporting
 		}
 		$refused = array();
 		$rows = $isPayment ? EInvoicingEReportingFlux10::aggregatePayments($collected['payments'], $dateStart, $dateEnd, $refused) : EInvoicingEReportingFlux10::aggregateTransactions($collected['invoices'], $dateStart, $dateEnd);
-		$fingerprint = EInvoicingEReportingFlux10::fingerprint($rows);
+		// B2B international entries of the period: invoices dated in it (10.1), cash-ins received in it (10.2)
+		$unitary = array();
+		foreach (($isPayment ? $collected['b2bint_payments'] : $collected['b2bint_invoices']) as $key => $entry) {
+			if ($entry['timestamp'] >= $dateStart && $entry['timestamp'] <= $dateEnd) {
+				$unitary[$key] = $isPayment ? $entry : $entry['data'];
+			}
+		}
+		$fingerprint = EInvoicingEReportingFlux10::fingerprint($rows, $unitary);
 
 		// The last deposit the platform did not reject is the one the administration holds
 		$log = self::readFlux10Log($kind, $dateStart, $dateEnd);
@@ -489,7 +566,7 @@ class EInvoicingEReporting
 			$typecode = ($held['fingerprint'] === $fingerprint) ? '' : EInvoicingEReportingFlux10::TYPE_CORRECTIVE;
 		}
 
-		return array('rows' => $rows, 'refused' => $refused, 'fingerprint' => $fingerprint, 'log' => $log, 'typecode' => $typecode);
+		return array('rows' => $rows, 'unitary' => $unitary, 'refused' => array_merge($refused, $isPayment ? $collected['b2bint_payment_errors'] : $collected['b2bint_errors']), 'fingerprint' => $fingerprint, 'log' => $log, 'typecode' => $typecode);
 	}
 
 	/**
@@ -514,7 +591,7 @@ class EInvoicingEReporting
 		if ($prepared === false) {
 			return -1;
 		}
-		if ($prepared['typecode'] === '' || ($prepared['typecode'] === EInvoicingEReportingFlux10::TYPE_INITIAL && empty($prepared['rows']))) {
+		if ($prepared['typecode'] === '' || ($prepared['typecode'] === EInvoicingEReportingFlux10::TYPE_INITIAL && empty($prepared['rows']) && empty($prepared['unitary']))) {
 			return 0;
 		}
 		if ($prepared['typecode'] === EInvoicingEReportingFlux10::TYPE_CORRECTIVE && !$provider->eReportingAcceptsCorrective()) {
@@ -522,16 +599,22 @@ class EInvoicingEReporting
 			return -1;
 		}
 		$sender = $provider->eReportingSender();
+		$einvoicing = new EInvoicing($this->db);
 		$header = array(
 			'id' => $provider->generateUuidV4(),
 			'typecode' => $prepared['typecode'],
 			'datetime' => dol_now(),
 			'sender_id' => (string) ($sender['id'] ?? ''),
 			'sender_name' => (string) ($sender['name'] ?? ''),
+			'sender_scheme' => (string) ($sender['scheme'] ?? '0238'),
+			'sender_role' => (string) ($sender['role'] ?? 'WK'),
 			'issuer_id' => $provider->eReportingIssuerId(),
 			'issuer_name' => (string) $mysoc->name,
+			// TG-6 / TT-16: the electronic address of the company, the one its e-invoices carry in BT-34. Optional in
+			// the standard (XP Z12-012 annexe A V1.5: 0..1); written so that the file suits both Hubtimize and Super PDP
+			'issuer_uri' => (string) $einvoicing->getSellerCommunicationURI(),
 		);
-		$xml = EInvoicingEReportingFlux10::build($kind, $prepared['rows'], $dateStart, $dateEnd, $header);
+		$xml = EInvoicingEReportingFlux10::build($kind, $prepared['rows'], $dateStart, $dateEnd, $header, $prepared['unitary']);
 		$errors = EInvoicingEReportingFlux10::validate($xml);
 		if (!empty($errors)) {
 			$this->errors = array_merge($this->errors, $errors);

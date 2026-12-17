@@ -141,11 +141,11 @@ class EReportingFixedCollection extends EInvoicingEReporting
 	 * @param int	$dateStart	First day of the period
 	 * @param int	$dateEnd	Last day of the period
 	 * @param bool	$byPayment	Invoices paid in the period
-	 * @return array{invoices:array<int,mixed>,payments:array<int,mixed>,b2bint:array<int,mixed>}
+	 * @return array<string,array<int|string,mixed>>
 	 */
 	public function collect($dateStart, $dateEnd, $byPayment = false)
 	{
-		return array('invoices' => array(), 'payments' => $this->payments, 'b2bint' => array());
+		return array('invoices' => array(), 'payments' => $this->payments, 'b2bint' => array(), 'b2bint_invoices' => array(), 'b2bint_payments' => array(), 'b2bint_errors' => array(), 'b2bint_payment_errors' => array());
 	}
 }
 
